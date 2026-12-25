@@ -1,0 +1,166 @@
+#!/usr/bin/python3 -I
+"""NetworkManager VPN auth-dialog wrapper for GlobalProtect SAML gateways.
+
+GNOME Shell (or nm-applet) runs this in place of nm-openconnect-auth-dialog.
+For openconnect connections with protocol=gp it signs in with gpauth (the
+SSO half of GlobalProtect-openconnect, opening the default browser), turns
+the SAML prelogin cookie into an openconnect session cookie with
+`openconnect --authenticate`, and hands cookie/gateway/gwcert/resolve back
+to NetworkManager. Everything else is passed to the original auth dialog.
+
+Protocol (old-style, non-external-UI):
+  stdin:  DATA_KEY=k\nDATA_VAL=v\n\n ... SECRET_KEY=k\nSECRET_VAL=v\n\n ... DONE\n\n
+  stdout: key\nvalue\n ... then \n\n ; then wait for QUIT on stdin and exit 0.
+"""
+import os
+import shlex
+import subprocess
+import sys
+import threading
+import time
+
+REAL_DIALOG = "/usr/lib/nm-openconnect-auth-dialog"
+LOG = os.path.expanduser("~/.cache/gp-nm-auth-dialog.log")
+AUTH_TIMEOUT = 110  # NetworkManager gives agents ~120 s to return secrets
+
+
+def log(msg):
+    try:
+        os.makedirs(os.path.dirname(LOG), exist_ok=True)
+        with open(LOG, "a") as f:
+            f.write(time.strftime("%F %T ") + msg + "\n")
+    except OSError:
+        pass
+
+
+def notify(msg):
+    try:
+        subprocess.Popen(["notify-send", "-a", "VPN", "-i", "network-vpn",
+                          "VPN sign-in failed", msg],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError:
+        pass
+
+
+def read_request(stdin):
+    """Read the DATA/SECRET block; return (raw lines, data dict)."""
+    raw, data, key = [], {}, None
+    for line in stdin:
+        raw.append(line)
+        s = line.rstrip("\n")
+        if s == "DONE":
+            # consume the trailing blank line if present
+            break
+        if s.startswith("DATA_KEY="):
+            key = s[len("DATA_KEY="):]
+        elif s.startswith("DATA_VAL=") and key is not None:
+            data[key] = s[len("DATA_VAL="):]
+            key = None
+    return raw, data
+
+
+def pass_through(raw):
+    """Run the real dialog, replaying what we already read from stdin."""
+    p = subprocess.Popen([REAL_DIALOG] + sys.argv[1:], stdin=subprocess.PIPE,
+                         text=True)
+    p.stdin.write("".join(raw))
+    p.stdin.flush()
+
+    def pump():
+        try:
+            for line in sys.stdin:
+                p.stdin.write(line)
+                p.stdin.flush()
+        except (BrokenPipeError, ValueError):
+            pass
+        try:
+            p.stdin.close()
+        except BrokenPipeError:
+            pass
+
+    threading.Thread(target=pump, daemon=True).start()
+    sys.exit(p.wait())
+
+
+def host_of(gateway):
+    g = gateway.strip()
+    if "://" in g:
+        g = g.split("://", 1)[1]
+    return g.split("/", 1)[0]
+
+
+def gp_sign_in(gateway):
+    import json
+    host = host_of(gateway)
+    log(f"signing in to {host} with gpauth")
+    r = subprocess.run(["gpauth", host, "--gateway", "--default-browser"],
+                       capture_output=True, text=True, timeout=AUTH_TIMEOUT)
+    if r.returncode != 0:
+        raise RuntimeError("gpauth failed: " + r.stderr.strip()[-300:])
+    out = r.stdout.strip()
+    res = json.loads(out[out.index("{"):])
+    ok = res.get("success") or {}
+    user, prelogin = ok.get("username"), ok.get("preloginCookie")
+    if not (user and prelogin):
+        raise RuntimeError("gpauth returned no prelogin cookie")
+
+    log(f"exchanging SSO token for a session cookie as {user}")
+    r = subprocess.run(
+        ["openconnect", "--protocol=gp", "--authenticate", "--non-inter",
+         f"--user={user}", "--usergroup=gateway:prelogin-cookie",
+         "--passwd-on-stdin", host],
+        input=prelogin + "\n", capture_output=True, text=True, timeout=60)
+    vals = {}
+    for line in r.stdout.splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            vals[k] = " ".join(shlex.split(v)) if v else ""
+    if r.returncode != 0 or not vals.get("COOKIE"):
+        raise RuntimeError("openconnect --authenticate failed: "
+                           + r.stderr.strip()[-300:])
+    secrets = {
+        "cookie": vals["COOKIE"],
+        "gateway": vals.get("CONNECT_URL") or host,
+        "gwcert": vals.get("FINGERPRINT", ""),
+    }
+    if vals.get("RESOLVE"):
+        secrets["resolve"] = vals["RESOLVE"]
+    return secrets
+
+
+def main():
+    raw, data = read_request(sys.stdin)
+    if data.get("protocol") != "gp" or not data.get("gateway"):
+        pass_through(raw)
+
+    try:
+        secrets = gp_sign_in(data["gateway"])
+    except Exception as e:  # noqa: BLE001 - report anything to the user
+        log(f"error: {e}")
+        notify(str(e)[:200])
+        sys.exit(1)
+
+    for k, v in secrets.items():
+        sys.stdout.write(f"{k}\n{v}\n")
+    sys.stdout.write("\n\n")
+    sys.stdout.flush()
+    log("secrets returned to NetworkManager")
+
+    # Wait for QUIT (or EOF) before exiting, as the protocol expects.
+    for line in sys.stdin:
+        if line.strip() == "QUIT":
+            break
+    sys.exit(0)
+
+
+if __name__ == "__main__":
+    # GNOME Shell closes the read end of our stderr; point fd 2 (ours and our
+    # children's) at the log so stray writes don't hit a broken pipe.
+    try:
+        os.makedirs(os.path.dirname(LOG), exist_ok=True)
+        fd = os.open(LOG, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    except OSError:
+        fd = os.open(os.devnull, os.O_WRONLY)
+    os.dup2(fd, 2)
+    sys.stderr = os.fdopen(2, "w", buffering=1)
+    main()

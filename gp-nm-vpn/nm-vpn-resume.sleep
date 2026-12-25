@@ -1,0 +1,70 @@
+#!/bin/sh
+# systemd-sleep hook: take persistent openconnect VPNs down cleanly before
+# suspend and bring them back up after resume.
+#
+# Why: with vpn.persistent=yes NetworkManager keeps the VPN "up" through
+# sleep, and on wake openconnect hangs trying to reconnect over a dead tunnel.
+# A clean disconnect + fresh connect (new SSO sign-in via the auth dialog)
+# is reliable. VPNs you switched off yourself aren't active at sleep time, so
+# they stay off.
+#
+# Installed to /usr/lib/systemd/system-sleep/nm-vpn-resume.
+# Called as: nm-vpn-resume pre|post suspend|hibernate|hybrid-sleep|...
+STATE=/run/nm-vpn-resume
+
+is_persistent_openconnect() {
+    [ "$(nmcli -g vpn.service-type con show "$1" 2>/dev/null)" = org.freedesktop.NetworkManager.openconnect ] &&
+    [ "$(nmcli -g vpn.persistent con show "$1" 2>/dev/null)" = yes ]
+}
+
+case "$1" in
+pre)
+    rm -rf "$STATE"
+    mkdir -p "$STATE"
+    nmcli -g UUID,TYPE con show --active 2>/dev/null | while IFS=: read -r uuid type; do
+        [ "$type" = vpn ] || continue
+        is_persistent_openconnect "$uuid" || continue
+        touch "$STATE/$uuid"
+        logger -t nm-vpn-resume "disconnecting VPN $uuid for sleep"
+        nmcli --wait 10 con down uuid "$uuid" >/dev/null 2>&1
+    done
+    # NetworkManager has already taken Wi-Fi down for sleep by now, so
+    # openconnect can't log off and lingers holding its tun device. SIGHUP
+    # makes it exit without logging off; SIGKILL anything still left.
+    pat='openconnect .*nm-openconnect-service-openconnect-helper'
+    if pgrep -f "$pat" >/dev/null; then
+        sleep 1
+        pkill -HUP -f "$pat" && sleep 2
+        pkill -KILL -f "$pat"
+        logger -t nm-vpn-resume "cleaned up leftover openconnect processes"
+    fi
+    ;;
+post)
+    # Reconnect as the desktop user, from their systemd user manager: the
+    # sign-in (browser SSO) has to go through GNOME Shell's secret agent, and
+    # `nmcli con up` as root grabs the secrets request with its own agent and
+    # fails. A plain D-Bus ActivateConnection from the user's manager works.
+    sess=$(loginctl show-seat seat0 -p ActiveSession --value 2>/dev/null)
+    user=$(loginctl show-session "$sess" -p Name --value 2>/dev/null)
+    for f in "$STATE"/*; do
+        [ -e "$f" ] || continue
+        u=$(basename "$f")
+        rm -f "$f"
+        if [ -z "$user" ]; then
+            logger -t nm-vpn-resume "no active desktop session; not reconnecting VPN $u"
+            continue
+        fi
+        logger -t nm-vpn-resume "will reconnect VPN $u as $user once the network is back"
+        NM=org.freedesktop.NetworkManager
+        systemd-run --machine="$user@.host" --user --no-block --quiet --collect \
+            sh -c "sleep 3
+                   # wait for real internet (not just a link) so the SSO page loads
+                   for i in \$(seq 60); do [ \"\$(nmcli networking connectivity check)\" = full ] && break; sleep 2; done
+                   p=\$(busctl call $NM /org/freedesktop/NetworkManager/Settings $NM.Settings GetConnectionByUuid s '$u' | cut -d'\"' -f2)
+                   busctl call $NM /org/freedesktop/NetworkManager $NM ActivateConnection ooo \"\$p\" / / >/dev/null \
+                     && logger -t nm-vpn-resume 'reconnect of VPN $u requested' \
+                     || logger -t nm-vpn-resume 'reconnect of VPN $u failed'"
+    done
+    ;;
+esac
+exit 0
